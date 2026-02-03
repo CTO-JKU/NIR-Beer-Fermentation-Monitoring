@@ -1,5 +1,8 @@
 numpy
 polars
+pandas
 scikit-learn
 chemotools
 matplotlib
+scipy
+pyparsing

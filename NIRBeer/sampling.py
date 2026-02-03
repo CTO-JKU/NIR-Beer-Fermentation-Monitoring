@@ -1,275 +1,258 @@
+from datetime import timedelta
+from typing import Union
+
 import numpy as np
 import pandas as pd
 import polars as pl
+from pyparsing import warnings
 from scipy.interpolate import PchipInterpolator
 
+DataFrameLike = Union[pd.DataFrame, pd.DataFrame]
 
-def build_pchip_interpolator_pl(
-    df_ext, time_col: str = "time", extract_col: str = "extract"
-):
+
+def _to_polars(df: DataFrameLike) -> pl.DataFrame:
+    return pl.from_pandas(df) if isinstance(df, pd.DataFrame) else df
+
+
+def _to_epoch_seconds(s: pl.Series) -> np.ndarray:
     """
-    Build a PCHIP interpolator from extract measurement data.
-
-    Parameters
-    ----------
-    df_ext : pl.DataFrame or pd.DataFrame
-        DataFrame with at least columns [time_col, extract_col].
-    time_col : str
-        Column name of time (numeric).
-    extract_col : str
-        Column name of extract values.
-
-    Returns
-    -------
-    pchip : PchipInterpolator
-        PCHIP interpolator f(t) -> extract.
-    df_ext_sorted_pl : pl.DataFrame
-        Extract data sorted by time (ascending), as Polars DataFrame.
+        Return a numpy array of float seconds.
     """
-    # Convert to Polars if needed
-    if isinstance(df_ext, pd.DataFrame):
-        df_ext_pl = pl.from_pandas(df_ext)
-    elif isinstance(df_ext, pl.DataFrame):
-        df_ext_pl = df_ext
-    else:
-        raise TypeError("df_ext must be a pandas or polars DataFrame")
-
-    df_ext_sorted_pl = df_ext_pl.sort(time_col)
-
-    t = df_ext_sorted_pl[time_col].to_numpy()
-    y = df_ext_sorted_pl[extract_col].to_numpy()
-
-    pchip = PchipInterpolator(t, y)
-
-    return pchip, df_ext_sorted_pl
+    epoch_ms = s.dt.epoch("ms")
+    return epoch_ms.cast(pl.Float64).to_numpy() / 1000.0
 
 
-def compute_rate_dependent_step(
-    rate: float, min_step: float, max_step: float, low_rate: float, high_rate: float
-) -> float:
-    """
-    Map extract consumption rate to a time step for NIR sampling.
+def _extract_time_external_value(df_external: pl.DataFrame,
+                                 time_col_name: str,
+                                 external_value_col_name: str
+                                 ) -> tuple[np.ndarray, np.ndarray]:
+    if df_external.is_empty():
+        raise ValueError("Extract DataFrame is empty or contains only nulls.")
 
-    rate : float
-        Extract consumption rate (positive if decreasing).
-    min_step : float
-        Minimum time step (for highest rate).
-    max_step : float
-        Maximum time step (for lowest rate).
-    low_rate : float
-        Rate below which we use max_step (very slow change).
-    high_rate : float
-        Rate above which we use min_step (very fast change).
-    """
-    if rate <= low_rate:
-        return max_step
-    if rate >= high_rate:
-        return min_step
+    time = _to_epoch_seconds(df_external[time_col_name])
+    external_value = df_external[external_value_col_name].to_numpy()
 
-    # Linear interpolation between (low_rate, max_step) and (high_rate, min_step)
+    # Remove duplicates
+    _, idx = np.unique(time, return_index=True)
+    if len(idx) < len(time):
+        idx = np.sort(idx)
+        time = time[idx]
+        external_value = external_value[idx]
+
+    return time, external_value
+
+
+def _build_pchip_interpolator(df_external: pl.DataFrame,
+                              time_col_name: str,
+                              external_value_col_name: str) -> PchipInterpolator:
+    time, external_value = _extract_time_external_value(df_external,
+                                                        time_col_name,
+                                                        external_value_col_name
+                                                        )
+
+    return PchipInterpolator(time, external_value)
+
+
+def _build_adaptive_time_grid(step_sizes: tuple[timedelta, timedelta], rate_values: tuple[float, float],
+                              rate: np.ndarray, time_external: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    min_step = step_sizes[0].total_seconds()
+    max_step = step_sizes[1].total_seconds()
+
+    if min_step <= 0 or max_step <= 0:
+        raise ValueError("min_step and max_step must be positive")
+
+    low_rate = rate_values[0]
+    high_rate = rate_values[1]
+
+    if high_rate <= low_rate:
+        raise ValueError("high_rate_per_hour must be > low_rate_per_hour")
+
     frac = (rate - low_rate) / (high_rate - low_rate)
-    step = max_step - frac * (max_step - min_step)
 
-    return step
+    frac = np.clip(frac, 0.0, 1.0)
+    steps = max_step - frac * (max_step - min_step)
+
+    chunks = []
+    for t_0, t_1, step in zip(time_external[:-1][valid], time_external[1:][valid], steps):
+        if t_1 > t_0:
+            chunks.append(np.arange(t_0, t_1, step))
+
+    return np.concatenate(chunks) if chunks else np.array([], dtype=np.float64)
 
 
-def select_nir_spectra_pl(
-    df_ext,
-    df_nir,
-    pchip: PchipInterpolator,
-    time_col_ext: str = "time",
-    extract_col: str = "extract",
-    time_col_nir: str = "time",
-    nir_nominal_dt: float = 0.04,
-    min_step: float = 60,
-    max_step: float = 100,
-    low_rate: float = 0.1,
-    high_rate: float = 3,
+def _compute_rate(time_external: np.ndarray, value_external: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    dt = np.diff(time_external)
+    dv = np.abs(np.diff(value_external))
+
+    valid = dt > 0
+    rate = np.zeros_like(dt, dtype=np.float64)
+    rate[valid] = 3600.0 * dv[valid] / dt[valid]
+
+    return rate, valid
+
+
+def _build_target_time_frame(
+    target_seconds: np.ndarray,
+    like_time_dtype: pl.DataType,
 ) -> pl.DataFrame:
     """
-    Select NIR spectra based on extract consumption rate and proximity
-    to extract measurement times. Returns a Polars DataFrame.
-
-    Parameters
-    ----------
-    df_ext : pl.DataFrame or pd.DataFrame
-        Extract measurement data.
-    df_nir : pl.DataFrame or pd.DataFrame
-        NIR spectra data.
-    pchip : PchipInterpolator
-        Interpolator f(t) giving extract at time t.
-    time_col_ext : str
-        Time column name in df_ext.
-    extract_col : str
-        Extract column name in df_ext.
-    time_col_nir : str
-        Time column name in df_nir.
-    nir_nominal_dt : float
-        Nominal NIR measurement interval (same unit as time).
-    min_step, max_step, low_rate, high_rate :
-        Parameters controlling rate-dependent sampling density.
-
-    Returns
-    -------
-    df_nir_selected_pl : pl.DataFrame
-        Subset of df_nir with an 'extract_interp' column (Polars).
+    Create a Polars DataFrame with a single column 'target_time' whose dtype
+    matches the NIR time column (Datetime/Date/numeric).
     """
-
-    # --- Convert to Polars if necessary ---
-    if isinstance(df_ext, pd.DataFrame):
-        df_ext_pl = pl.from_pandas(df_ext)
-    elif isinstance(df_ext, pl.DataFrame):
-        df_ext_pl = df_ext
-    else:
-        raise TypeError("df_ext must be a pandas or polars DataFrame")
-
-    if isinstance(df_nir, pd.DataFrame):
-        df_nir_pl = pl.from_pandas(df_nir)
-    elif isinstance(df_nir, pl.DataFrame):
-        df_nir_pl = df_nir
-    else:
-        raise TypeError("df_nir must be a pandas or polars DataFrame")
-
-    # --- Sort by time ---
-    df_ext_sorted = df_ext_pl.sort(time_col_ext)
-    df_nir_sorted = df_nir_pl.sort(time_col_nir)
-
-    # Convert to NumPy for the selection algorithm
-    t_ext = df_ext_sorted[time_col_ext].to_numpy()
-    e_ext = df_ext_sorted[extract_col].to_numpy()
-    t_nir = df_nir_sorted[time_col_nir].to_numpy()
-
-    selected_indices = set()
-
-    # 1. Rate-based selection across intervals
-    for i in range(len(t_ext) - 1):
-        t_start = t_ext[i]
-        t_end = t_ext[i + 1]
-        e_start = e_ext[i]
-        e_end = e_ext[i + 1]
-
-        dt = t_end - t_start
-        if dt <= 0:
-            continue
-
-        # Positive consumption rate if extract decreases
-        rate = max(0.0, (e_start - e_end) / dt)
-
-        step = compute_rate_dependent_step(
-            rate,
-            min_step=min_step,
-            max_step=max_step,
-            low_rate=low_rate,
-            high_rate=high_rate,
+    if like_time_dtype in (pl.Datetime, pl.Date):
+        # Polars stores Datetime as an integer count in its time unit.
+        time_unit = getattr(like_time_dtype, "time_unit", "us")  # ns/us/ms
+        factor = {"ns": 1_000_000_000, "us": 1_000_000, "ms": 1_000}.get(
+            time_unit, 1_000_000
+        )
+        vals = (target_seconds * factor).astype(np.int64)
+        return pl.DataFrame({"target_time": vals}).with_columns(
+            pl.col("target_time").cast(pl.Int64).cast(like_time_dtype)
         )
 
-        # Create grid of target times in [t_start, t_end]
-        n_steps = max(1, int(np.floor(dt / step)))
-        target_times = t_start + np.arange(n_steps + 1) * (dt / n_steps)
-        target_times = np.clip(target_times, t_start, t_end)
+    # numeric time axis
+    return pl.DataFrame({"target_time": target_seconds.astype(np.float64)})
 
-        for tt in target_times:
-            # closest NIR index
-            idx = np.searchsorted(t_nir, tt)
-            cand_indices = []
-            if idx < len(t_nir):
-                cand_indices.append(idx)
-            if idx > 0:
-                cand_indices.append(idx - 1)
-            if not cand_indices:
-                continue
-            best_idx = min(cand_indices, key=lambda j: abs(t_nir[j] - tt))
-            selected_indices.add(best_idx)
 
-    # 2. Ensure closest NIR around each real extract measurement is included
-    half_window = 2.0 * nir_nominal_dt
+def select_spectra(
+        df_spectra: DataFrameLike,
+        df_external: DataFrameLike,
+        df_header_names: tuple[str, str, str] = ("BatchName", "TimeStamp", "Eapp"),
+        tolerance: timedelta = timedelta(minutes=5),
+        step_sizes: tuple[timedelta, timedelta] = (timedelta(hours=1), timedelta(hours=12)),
+        rate_values: tuple[float, float] = (0.01, 0.1)
+) -> dict:
+    """
+    Args:
+        df_spectra:
+        df_external:
+        df_header_names:
+        tolerance:
+        step_sizes:
+        rate_values:
 
-    for t_meas in t_ext:
-        idx = np.searchsorted(t_nir, t_meas)
-        cand_indices = []
-        if idx < len(t_nir):
-            cand_indices.append(idx)
-        if idx > 0:
-            cand_indices.append(idx - 1)
-        if not cand_indices:
-            continue
+    Returns:
 
-        best_idx = min(cand_indices, key=lambda j: abs(t_nir[j] - t_meas))
-        if abs(t_nir[best_idx] - t_meas) <= half_window:
-            selected_indices.add(best_idx)
+    """
+    batchname_col_name, time_col_name, external_value_col_name = df_header_names
 
-    # 3. Build Polars DataFrame for selected rows and assign interpolated extract
-    selected_indices_sorted = sorted(selected_indices)
+    df_spectra = _to_polars(df_spectra).sort(time_col_name).with_row_index("orig_row_idx")
+    df_external = _to_polars(df_external).sort(time_col_name)
 
-    # Use take to select rows by index
-    df_nir_selected = df_nir_sorted[selected_indices_sorted]
+    batch_names = df_external[batchname_col_name].unique()
 
-    # Compute interpolated extract via PCHIP (NumPy) and add as new column
-    t_sel = df_nir_selected[time_col_nir].to_numpy()
-    extract_interp = pchip(t_sel)
+    selected_spectra = dict.fromkeys(batch_names)
 
-    df_nir_selected = df_nir_selected.with_columns(
-        pl.Series("Eapp_interp", extract_interp)
-    )
+    for batch_name in batch_names:
+        df_batch_spectra = df_spectra.filter(pl.col(batchname_col_name) == batch_name)
+        df_batch_external = df_external.filter(pl.col(batchname_col_name) == batch_name)
 
-    return df_nir_selected
+        pchip_interpolator = _build_pchip_interpolator(df_batch_external,
+                                                       time_col_name,
+                                                       external_value_col_name
+                                                       )
+
+        df_mandatory_data_points = df_batch_external.join_asof(
+            df_batch_spectra,
+            left_on=time_col_name,
+            right_on=time_col_name,
+            strategy="nearest",
+            tolerance=tolerance,
+        )
+
+        missing = df_mandatory_data_points.filter(pl.col("orig_row_idx").is_null())
+        if not missing.is_empty():
+            n_miss = missing.height
+            first_miss = missing[time_col_name][0]
+            warnings.warn(
+                f"{n_miss} extract measurements have no matching NIR spectrum in {batch_name} within {tolerance}."
+                f"First miss at: {first_miss}. These measurements will not be represented.",
+                UserWarning,
+            )
+
+        mandatory_idx = (
+            df_mandatory_data_points.filter(pl.col("orig_row_idx").is_not_null())["orig_row_idx"]
+            .unique()
+            .to_numpy()
+        )
+
+        time_external = _to_epoch_seconds(df_batch_external[time_col_name])
+        value_external = df_batch_external[external_value_col_name].to_numpy()
+
+        rate, valid = _compute_rate(time_external, value_external)
+
+        time_grid = _build_adaptive_time_grid(step_sizes, rate_values, rate, time_external, valid)
+
+        if time_grid.size:
+            nir_time_dtype = df_batch_spectra.schema[time_col_name]
+            targets = _build_target_time_frame(time_grid, nir_time_dtype)
+
+            adaptive = targets.join_asof(
+                df_batch_spectra,
+                left_on="target_time",
+                right_on=time_col_name,
+                strategy="nearest",
+                # Optional safety: don't jump further than max_step
+                tolerance=step_sizes[1]
+            )
+
+            adaptive_idx = (
+                adaptive.filter(pl.col("orig_row_idx").is_not_null())["orig_row_idx"]
+                .unique()
+                .to_numpy()
+            )
+        else:
+            adaptive_idx = np.array([], dtype=np.int64)
+
+        final_idx = np.unique(np.concatenate([mandatory_idx, adaptive_idx])).astype(int)
+
+        selected = (
+            df_batch_spectra.filter(pl.col("orig_row_idx").is_in(final_idx))
+            .drop("orig_row_idx")
+            .sort(time_col_name)
+        )
+
+        t_sel_s = _to_epoch_seconds(selected[time_col_name])
+        selected = selected.with_columns(
+            pl.Series(f"{external_value_col_name}_interp", pchip_interpolator(t_sel_s))
+        )
+
+        selected_spectra[batch_name] = selected
+    return selected_spectra
 
 
 if __name__ == "__main__":
     df_dsa = pl.read_ipc("data/Beer_Analyzer_Data_full.feather")
     df_nir = pl.read_ipc("data/Fermentation_NIR_absorbance_full.feather")
 
-    # Select a single batch for testing
-    batch_name = "01_Zwickelbier"
-    df_dsa_batch = df_dsa.filter(pl.col("BatchName") == batch_name)
-    df_nir_batch = df_nir.filter(pl.col("BatchName") == batch_name)
+    selected_spectra_dict = select_spectra(df_nir, df_dsa)
 
-    # Example: df_ext_pl and df_nir_pl are Polars DataFrames
 
-    # Build PCHIP interpolator
-    pchip, df_ext_sorted_pl = build_pchip_interpolator_pl(
-        df_dsa_batch, time_col="CumulativeTime", extract_col="Eapp"
+
+    selected_batch = selected_spectra_dict["01_Zwickelbier"]
+    spectra_batch = df_nir.filter(pl.col("BatchName") == "01_Zwickelbier")
+    external_batch = df_dsa.filter(pl.col("BatchName") == "01_Zwickelbier")
+
+    print(selected_batch.shape)
+    print(f"Input NIR rows: {spectra_batch.height}")
+    print(f"Input Ext rows: {external_batch.height}")
+    print(f"Selected NIR rows: {selected_batch.height}")
+
+    #Verification: each extract point maps to a selected NIR (when available within tolerance)
+    check = (
+        df_dsa.filter(pl.col("BatchName") == "01_Zwickelbier").sort("TimeStamp")
+        .join_asof(
+            selected_batch.sort("TimeStamp").with_columns(
+                pl.col("TimeStamp").alias("TimeStamp_NIR")
+            ),
+            left_on="TimeStamp",
+            right_on="TimeStamp",
+            strategy="nearest",
+            tolerance=timedelta(minutes=5),
+        )
+        .select(["TimeStamp", "TimeStamp_NIR", "Eapp", "Eapp_interp"])
     )
+    print(check)
+    print("Unmatched Extract Measurements:", check["TimeStamp_NIR"].null_count())
 
-    # Select NIR spectra, result is Polars
-    df_nir_selected_pl = select_nir_spectra_pl(
-        df_ext=df_ext_sorted_pl,
-        df_nir=df_nir_batch,
-        pchip=pchip,
-        time_col_ext="CumulativeTime",
-        extract_col="Eapp",
-        time_col_nir="CumulativeTime",
-        nir_nominal_dt=0.04,  # if NIR is ~every 5 min
-        min_step=2,
-        max_step=10,
-        low_rate=0.01,
-        high_rate=0.08,
-    )
 
-    print(df_nir_selected_pl.head(10))
-
-    # Plot extract_interp vs CumulativeTime
-
-    import matplotlib.pyplot as plt
-
-    plt.figure(figsize=(8, 5))
-    plt.scatter(
-        df_ext_sorted_pl["CumulativeTime"].to_numpy(),
-        df_ext_sorted_pl["Eapp"].to_numpy(),
-        color="red",
-        label="Actual Extract Measurements",
-    )
-    plt.plot(
-        df_nir_selected_pl["CumulativeTime"].to_numpy(),
-        df_nir_selected_pl["Eapp_interp"].to_numpy(),
-        "o-",
-        label="Interpolated Extract (Selected NIR)",
-        markersize=2,
-    )
-
-    plt.xlabel("Cumulative Time")
-    plt.ylabel("Extract")
-    plt.title(f"Extract Interpolation for Batch {batch_name}")
-    plt.legend()
-    plt.grid(True)
-    plt.show()
